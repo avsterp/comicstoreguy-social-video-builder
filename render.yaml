@@ -1,0 +1,294 @@
+import os
+import shutil
+import subprocess
+import uuid
+import zipfile
+from pathlib import Path
+
+import imageio_ffmpeg
+from flask import Flask, flash, redirect, render_template, request, send_file, url_for
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+from werkzeug.utils import secure_filename
+
+BASE_DIR = Path(__file__).resolve().parent
+UPLOAD_DIR = BASE_DIR / "tmp" / "uploads"
+OUTPUT_DIR = BASE_DIR / "tmp" / "outputs"
+STATIC_DIR = BASE_DIR / "static"
+MUSIC_DIR = BASE_DIR / "sample_music"
+for folder in (UPLOAD_DIR, OUTPUT_DIR, MUSIC_DIR):
+    folder.mkdir(parents=True, exist_ok=True)
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "comicstoreguy-dev-secret")
+app.config["MAX_CONTENT_LENGTH"] = 300 * 1024 * 1024
+
+VIDEO_W = 1080
+VIDEO_H = 1920
+MAX_IMAGES = 30
+MAX_SECONDS = 20
+CTA_SECONDS = 3
+ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+MUSIC_CHOICES = {"upbeat", "heroic", "dramatic", "retro", "chill"}
+
+
+def ffmpeg_path():
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def clean_old_outputs():
+    # Keep recent outputs, remove old temporary folders opportunistically.
+    for parent in (UPLOAD_DIR, OUTPUT_DIR):
+        for item in parent.glob("*"):
+            try:
+                if item.name == ".keep":
+                    continue
+                if item.is_dir():
+                    shutil.rmtree(item, ignore_errors=True)
+            except Exception:
+                pass
+
+
+def safe_extract(zip_path: Path, dest: Path):
+    with zipfile.ZipFile(zip_path, "r") as archive:
+        for member in archive.infolist():
+            if member.is_dir():
+                continue
+            name = Path(member.filename).name
+            if not name:
+                continue
+            if Path(name).suffix.lower() not in ALLOWED_IMAGE_EXTS:
+                continue
+            target = dest / secure_filename(name)
+            with archive.open(member) as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+
+
+def discover_images(folder: Path):
+    images = []
+    for path in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+        if path.suffix.lower() in ALLOWED_IMAGE_EXTS:
+            try:
+                with Image.open(path) as im:
+                    im.verify()
+                images.append(path)
+            except Exception:
+                continue
+    return images[:MAX_IMAGES]
+
+
+def load_font(size: int):
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+    ]
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return ImageFont.truetype(candidate, size=size)
+    return ImageFont.load_default()
+
+
+def cover_fit(im: Image.Image, size):
+    return ImageOps.fit(im, size, method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+
+
+def contain_fit(im: Image.Image, size, bg=(8, 14, 24)):
+    base = Image.new("RGB", size, bg)
+    copy = ImageOps.contain(im.convert("RGB"), size, method=Image.Resampling.LANCZOS)
+    x = (size[0] - copy.width) // 2
+    y = (size[1] - copy.height) // 2
+    base.paste(copy, (x, y))
+    return base
+
+
+def draw_wrapped_text(draw, text, font, max_width):
+    words = text.split()
+    lines = []
+    current = ""
+    for word in words:
+        test = (current + " " + word).strip()
+        if draw.textbbox((0, 0), test, font=font)[2] <= max_width:
+            current = test
+        else:
+            if current:
+                lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines[:3]
+
+
+def add_branding(frame: Image.Image, caption: str | None):
+    frame = frame.convert("RGB")
+    draw = ImageDraw.Draw(frame)
+
+    logo_path = STATIC_DIR / "logo.png"
+    if logo_path.exists():
+        logo = Image.open(logo_path).convert("RGBA")
+        logo.thumbnail((220, 220), Image.Resampling.LANCZOS)
+        margin = 36
+        shadow = Image.new("RGBA", logo.size, (0, 0, 0, 0))
+        shadow_draw = ImageDraw.Draw(shadow)
+        shadow_draw.rounded_rectangle((0, 0, logo.width, logo.height), radius=18, fill=(0, 0, 0, 90))
+        frame.paste(shadow, (VIDEO_W - logo.width - margin + 6, margin + 6), shadow)
+        frame.paste(logo, (VIDEO_W - logo.width - margin, margin), logo)
+
+    if caption:
+        caption = caption.strip()
+    if caption:
+        font = load_font(58)
+        lines = draw_wrapped_text(draw, caption, font, VIDEO_W - 120)
+        line_height = 72
+        box_h = 40 + line_height * len(lines)
+        y0 = VIDEO_H - box_h - 95
+        overlay = Image.new("RGBA", frame.size, (0, 0, 0, 0))
+        od = ImageDraw.Draw(overlay)
+        od.rounded_rectangle((50, y0, VIDEO_W - 50, y0 + box_h), radius=28, fill=(0, 0, 0, 150))
+        frame = Image.alpha_composite(frame.convert("RGBA"), overlay).convert("RGB")
+        draw = ImageDraw.Draw(frame)
+        y = y0 + 22
+        for line in lines:
+            bbox = draw.textbbox((0, 0), line, font=font)
+            x = (VIDEO_W - (bbox[2] - bbox[0])) // 2
+            for dx, dy in ((3, 3), (-3, 3), (3, -3), (-3, -3)):
+                draw.text((x + dx, y + dy), line, font=font, fill=(0, 0, 0))
+            draw.text((x, y), line, font=font, fill=(255, 255, 255))
+            y += line_height
+    return frame
+
+
+def make_image_slide(src: Path, dst: Path, caption: str | None):
+    with Image.open(src) as im:
+        im = ImageOps.exif_transpose(im)
+        blurred = cover_fit(im.convert("RGB"), (VIDEO_W, VIDEO_H)).filter(Image.Filter.GaussianBlur(18)) if False else None
+        # Use a clean contain fit so comic covers are not cropped.
+        frame = contain_fit(im, (VIDEO_W, VIDEO_H), bg=(7, 16, 28))
+    frame = add_branding(frame, caption)
+    frame.save(dst, "JPEG", quality=92, optimize=True)
+
+
+def make_cta(dst: Path):
+    frame = Image.new("RGB", (VIDEO_W, VIDEO_H), (7, 16, 28))
+    draw = ImageDraw.Draw(frame)
+    logo_path = STATIC_DIR / "logo.png"
+    if logo_path.exists():
+        logo = Image.open(logo_path).convert("RGBA")
+        logo.thumbnail((520, 520), Image.Resampling.LANCZOS)
+        frame.paste(logo, ((VIDEO_W - logo.width) // 2, 330), logo)
+    title_font = load_font(82)
+    body_font = load_font(62)
+    small_font = load_font(48)
+    lines = [("Shop new comics now", title_font), ("ComicStoreGuy.com", body_font), ("Fresh covers. New finds. Great stories.", small_font)]
+    y = 900
+    for text, font in lines:
+        bbox = draw.textbbox((0, 0), text, font=font)
+        x = (VIDEO_W - (bbox[2] - bbox[0])) // 2
+        draw.text((x + 4, y + 4), text, font=font, fill=(0, 0, 0))
+        draw.text((x, y), text, font=font, fill=(255, 255, 255))
+        y += 105
+    frame.save(dst, "JPEG", quality=94, optimize=True)
+
+
+def write_concat_file(frames, duration, cta_frame, work_dir: Path):
+    concat = work_dir / "concat.txt"
+    with open(concat, "w", encoding="utf-8") as f:
+        for frame in frames:
+            f.write(f"file '{frame.as_posix()}'\n")
+            f.write(f"duration {duration:.4f}\n")
+        f.write(f"file '{cta_frame.as_posix()}'\n")
+        f.write(f"duration {CTA_SECONDS:.4f}\n")
+        f.write(f"file '{cta_frame.as_posix()}'\n")
+    return concat
+
+
+def selected_audio(music_choice: str, uploaded_music, work_dir: Path):
+    if uploaded_music and uploaded_music.filename:
+        filename = secure_filename(uploaded_music.filename)
+        if not filename.lower().endswith(".mp3"):
+            raise ValueError("Uploaded music must be an MP3 file.")
+        path = work_dir / filename
+        uploaded_music.save(path)
+        return path
+    if music_choice not in MUSIC_CHOICES:
+        music_choice = "upbeat"
+    wav = MUSIC_DIR / f"{music_choice}.wav"
+    if not wav.exists():
+        subprocess.run(["python", str(BASE_DIR / "generate_sample_music.py")], cwd=str(BASE_DIR), check=True)
+    return wav
+
+
+def build_video(image_paths, caption, music_choice, uploaded_music, output_path: Path, work_dir: Path):
+    frame_dir = work_dir / "frames"
+    frame_dir.mkdir(parents=True, exist_ok=True)
+    usable_seconds = MAX_SECONDS - CTA_SECONDS
+    per_image = max(0.55, usable_seconds / max(1, len(image_paths)))
+    frames = []
+    for idx, src in enumerate(image_paths, start=1):
+        dst = frame_dir / f"slide_{idx:03d}.jpg"
+        make_image_slide(src, dst, caption)
+        frames.append(dst)
+    cta = frame_dir / "cta.jpg"
+    make_cta(cta)
+    concat_file = write_concat_file(frames, per_image, cta, work_dir)
+    audio = selected_audio(music_choice, uploaded_music, work_dir)
+    cmd = [
+        ffmpeg_path(), "-y",
+        "-f", "concat", "-safe", "0", "-i", str(concat_file),
+        "-stream_loop", "-1", "-i", str(audio),
+        "-t", str(MAX_SECONDS),
+        "-vf", "fps=30,format=yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "160k", "-shortest",
+        "-movflags", "+faststart",
+        str(output_path),
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+@app.route("/", methods=["GET"])
+def index():
+    return render_template("index.html", music_choices=sorted(MUSIC_CHOICES))
+
+
+@app.route("/generate", methods=["POST"])
+def generate():
+    job_id = uuid.uuid4().hex
+    work_dir = UPLOAD_DIR / job_id
+    work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        zip_file = request.files.get("zip_file")
+        if not zip_file or not zip_file.filename.lower().endswith(".zip"):
+            flash("Please upload a ZIP file containing comic images.")
+            return redirect(url_for("index"))
+        zip_path = work_dir / secure_filename(zip_file.filename)
+        zip_file.save(zip_path)
+        extract_dir = work_dir / "images"
+        extract_dir.mkdir()
+        safe_extract(zip_path, extract_dir)
+        image_paths = discover_images(extract_dir)
+        if not image_paths:
+            flash("No usable JPG, PNG, or WEBP images were found in the ZIP.")
+            return redirect(url_for("index"))
+        if len(list(extract_dir.iterdir())) > MAX_IMAGES:
+            image_paths = image_paths[:MAX_IMAGES]
+        caption = request.form.get("caption", "").strip()
+        music_choice = request.form.get("music_choice", "upbeat")
+        uploaded_music = request.files.get("music_file")
+        output_path = OUTPUT_DIR / f"comicstoreguy-video-{job_id}.mp4"
+        build_video(image_paths, caption, music_choice, uploaded_music, output_path, work_dir)
+        return send_file(output_path, as_attachment=True, download_name="comicstoreguy-social-video.mp4", mimetype="video/mp4")
+    except subprocess.CalledProcessError as exc:
+        message = (exc.stderr or str(exc))[-1200:]
+        flash("Video generation failed. Render log details: " + message)
+        return redirect(url_for("index"))
+    except Exception as exc:
+        flash(f"Video generation failed: {exc}")
+        return redirect(url_for("index"))
+
+
+@app.route("/health")
+def health():
+    return {"status": "ok"}
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=True)

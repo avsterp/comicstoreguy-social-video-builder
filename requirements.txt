@@ -1,0 +1,37 @@
+import math
+import os
+import struct
+import wave
+from pathlib import Path
+
+OUT_DIR = Path(__file__).resolve().parent / "sample_music"
+OUT_DIR.mkdir(exist_ok=True)
+SAMPLE_RATE = 44100
+DURATION = 24
+PRESETS = {
+    "upbeat": ([261.63, 329.63, 392.00, 523.25], 2.4),
+    "heroic": ([196.00, 261.63, 329.63, 392.00], 1.8),
+    "dramatic": ([174.61, 207.65, 261.63, 311.13], 1.2),
+    "retro": ([220.00, 277.18, 329.63, 440.00], 2.0),
+    "chill": ([196.00, 246.94, 293.66, 349.23], 1.0),
+}
+
+def write_wav(name, freqs, speed):
+    path = OUT_DIR / f"{name}.wav"
+    with wave.open(str(path), "w") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(SAMPLE_RATE)
+        total = SAMPLE_RATE * DURATION
+        for i in range(total):
+            t = i / SAMPLE_RATE
+            idx = int(t * speed) % len(freqs)
+            f = freqs[idx]
+            env = min(1.0, t * 4) * min(1.0, (DURATION - t) * 4)
+            sample = 0.20 * env * math.sin(2 * math.pi * f * t)
+            sample += 0.06 * env * math.sin(2 * math.pi * f * 2 * t)
+            wav.writeframes(struct.pack("<h", int(max(-1, min(1, sample)) * 32767)))
+
+for name, (freqs, speed) in PRESETS.items():
+    write_wav(name, freqs, speed)
+print("Generated placeholder royalty-free WAV files in sample_music/.")
